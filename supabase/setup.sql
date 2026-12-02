@@ -1812,3 +1812,110 @@ $$;
 -- Izin akses tabel dan fungsi untuk role anon & authenticated
 grant all on gerbang_anggota, gerbang_setting, gerbang_jadwal, gerbang_berhalangan to anon, authenticated;
 grant usage, select on all sequences in schema public to anon, authenticated;
+
+-- =====================================================================
+-- 15. NOTIFIKASI TELEGRAM — tiap ada check-in pagi baru
+-- =====================================================================
+-- Mengirim pesan ke Telegram setiap kali ada baris baru di tabel check_ins.
+-- Pengiriman 100% di sisi server lewat ekstensi pg_net (HTTP async, jadi
+-- tidak memperlambat / memblokir proses check-in siswa).
+--
+-- LANGKAH SETUP (sekali saja):
+--   1. Chat @BotFather di Telegram -> /newbot -> simpan token bot.
+--   2. Kirim pesan apa saja ke bot-mu, lalu buka:
+--        https://api.telegram.org/bot<TOKEN>/getUpdates
+--      dan catat angka "chat":{"id": ...} (chat pribadi = angka positif).
+--   3. Jalankan file ini di Supabase SQL Editor.
+--   4. Isi token & chat id lewat SQL Editor:
+--        update app_settings
+--           set telegram_bot_token = '123456:ABC...',
+--               telegram_chat_id   = '123456789',
+--               notify_enabled     = true
+--         where id = 1;
+--
+-- Keamanan: token disimpan di tabel app_settings yang RLS-nya AKTIF dan
+-- TANPA policy -> tidak bisa dibaca/ditulis lewat anon key (REST API).
+-- Hanya fungsi security definer & SQL Editor yang dapat mengaksesnya.
+
+-- 15a. Ekstensi pg_net (HTTP async). Dipasang di schema `extensions`.
+create schema if not exists extensions;
+create extension if not exists pg_net with schema extensions;
+
+-- 15b. Tabel pengaturan aplikasi (1 baris, id=1).
+create table if not exists app_settings (
+  id int primary key default 1 check (id = 1),
+  telegram_bot_token text default '',
+  telegram_chat_id text default '',
+  notify_enabled boolean not null default false,
+  updated_at timestamptz default now()
+);
+insert into app_settings (id) values (1) on conflict (id) do nothing;
+
+-- RLS aktif, TANPA policy + cabut hak -> anon/authenticated tidak bisa akses
+-- langsung. Hanya security definer (pemilik tabel) & SQL Editor yang bisa.
+alter table app_settings enable row level security;
+revoke all on app_settings from anon, authenticated;
+
+-- 15c. Fungsi trigger: kirim pesan Telegram untuk check-in baru.
+create or replace function notify_telegram_checkin()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, extensions, net
+as $$
+declare
+  v_token text;
+  v_chat text;
+  v_enabled boolean;
+  v_nama text;
+  v_kelas text;
+  v_jam text;
+  v_text text;
+begin
+  select telegram_bot_token, telegram_chat_id, notify_enabled
+    into v_token, v_chat, v_enabled
+  from app_settings where id = 1;
+
+  -- Lewati bila belum diaktifkan / belum dikonfigurasi.
+  if coalesce(v_enabled, false) is not true
+     or coalesce(trim(v_token), '') = ''
+     or coalesce(trim(v_chat), '') = '' then
+    return new;
+  end if;
+
+  v_nama  := coalesce(nullif(trim(new.nama_manual), ''), 'Siswa');
+  v_kelas := coalesce(nullif(trim(new.kelas_manual), ''), '-');
+  -- Jam ditampilkan dalam WIB (Asia/Jakarta), apa pun zona database.
+  v_jam   := to_char(new.checked_in_at at time zone 'Asia/Jakarta', 'HH24:MI:SS');
+
+  v_text := '🌅 Absen pagi baru' || chr(10) ||
+            '👤 ' || v_nama || chr(10) ||
+            '🏫 ' || v_kelas || chr(10) ||
+            '🕐 ' || v_jam || ' WIB';
+
+  -- Kirim via Telegram Bot API (async — request dieksekusi setelah commit).
+  perform net.http_post(
+    url  := 'https://api.telegram.org/bot' || v_token || '/sendMessage',
+    body := jsonb_build_object(
+              'chat_id', v_chat,
+              'text', v_text,
+              'disable_notification', false
+            ),
+    headers := '{"Content-Type": "application/json"}'::jsonb
+  );
+
+  return new;
+exception
+  when others then
+    -- Notifikasi TIDAK boleh menggagalkan check-in siswa.
+    raise warning 'notify_telegram_checkin gagal: %', SQLERRM;
+    return new;
+end;
+$$;
+
+-- 15d. Trigger AFTER INSERT pada check_ins.
+drop trigger if exists trg_notify_telegram_checkin on check_ins;
+create trigger trg_notify_telegram_checkin
+  after insert on check_ins
+  for each row
+  execute function notify_telegram_checkin();

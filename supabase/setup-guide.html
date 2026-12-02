@@ -51,6 +51,7 @@
           <li>Tabel <code>sessions</code> (1 baris, id=1) + fungsi <code>get_session_status()</code></li>
           <li>Tabel <code>students</code>, <code>check_ins</code> (+ kolom <code>nama_manual</code>/<code>kelas_manual</code>), dan <code>pending_students</code></li>
           <li>Tabel <code>morning_records</code> (apresiasi "Berangkat Pagi")</li>
+          <li>Tabel <code>app_settings</code> (pengaturan notifikasi Telegram; RLS tanpa policy) + ekstensi <code>pg_net</code> &amp; trigger notifikasi check-in</li>
           <li>Fungsi <code>submit_checkin_manual()</code>, <code>list_pending_students()</code>,
             <code>approve_pending_student()</code>, <code>reject_pending_student()</code>,
             <code>list_today_checkins()</code>, <code>get_server_date()</code></li>
@@ -167,6 +168,31 @@
       <strong>Jadwal Petugas Gerbang</strong> (<code>jadwal-gerbang/</code>) — bagian jadwal piket
       di halaman apresiasi sudah dihapus.</div>
     <div class="notice">Menghapus siswa juga menghapus riwayat check-in &amp; catatan pagi miliknya (<code>ON DELETE CASCADE</code>).</div>
+  </div>
+
+  <div class="card">
+    <h2>9. Notifikasi Telegram (opsional)</h2>
+    <p>Dapatkan pesan Telegram otomatis setiap ada siswa check-in pagi
+      (nama, kelas, jam WIB). Notifikasi dikirim dari server lewat trigger
+      <code>check_ins</code>, jadi tetap jalan walau dashboard tidak dibuka.</p>
+    <ol>
+      <li>Chat <strong>@BotFather</strong> di Telegram &rarr; <code>/newbot</code> &rarr; simpan token bot.</li>
+      <li>Kirim pesan apa saja ke bot-mu, lalu buka
+        <code>https://api.telegram.org/bot&lt;TOKEN&gt;/getUpdates</code> dan catat
+        <code>"chat":{"id": ...}</code> (chat pribadi = angka positif; grup = negatif).</li>
+      <li>Jalankan <code>supabase/setup.sql</code> di Supabase SQL Editor.</li>
+      <li>Isi token &amp; chat id lewat SQL Editor:</li>
+    </ol>
+    <pre>update app_settings
+   set telegram_bot_token = '123456:ABC...',
+       telegram_chat_id   = '123456789',
+       notify_enabled     = true
+ where id = 1;</pre>
+    <p>Tes dengan satu check-in. Cek pengiriman:</p>
+    <pre>select id, status_code, content, error_msg, created
+from net._http_response order by created desc limit 5;</pre>
+    <div class="notice">Token disimpan di tabel <code>app_settings</code> yang dilindungi RLS
+      (tidak bisa dibaca anon key). Kalau token salah / Telegram down, check-in tetap tersimpan.</div>
   </div>
 
 </div>

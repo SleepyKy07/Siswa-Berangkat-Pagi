@@ -8,7 +8,7 @@ Program absensi sekolah menggunakan QR permanen + server-side validation.
 |----------|-----------|---------|
 | **Frontend** | HTML / CSS / Vanilla JS (GitHub Pages) | Semua file lama tetap bekerja tanpa perubahan |
 | **Backend** | Supabase (free tier) | Postgres + Storage + API |
-| **Database** | Postgres via Supabase | Tabel: sessions, students, check_ins, pending_students, morning_records, gerbang_anggota, gerbang_setting, gerbang_jadwal, gerbang_berhalangan |
+| **Database** | Postgres via Supabase | Tabel: sessions, students, check_ins, pending_students, morning_records, app_settings, gerbang_anggota, gerbang_setting, gerbang_jadwal, gerbang_berhalangan |
 | **Storage** | Supabase Storage bucket `selfies` | Privat, dilihat admin via signed URL singkat |
 | **Routing** | `/checkin` → status & aksi | QR permanen di gerbang |
 
@@ -21,6 +21,7 @@ Program absensi sekolah menggunakan QR permanen + server-side validation.
 - **Data Pending**: Semua check-in masuk `pending_students` dan menunggu persetujuan admin sebelum poin dicatat
 - **Berangkat Pagi**: Semua check-in sebelum jam tutup sesi (mis. 06:40) dicatat dan diperlakukan sama (1x = 1 poin)
 - **Dashboard Admin**: Status + daftar check-in + status poin + lihat selfie + tinjau data pending
+- **Notifikasi Telegram**: tiap check-in baru mengirim pesan ke bot Telegram admin (nama, kelas, jam WIB) — server-side, tanpa perlu dashboard terbuka
 
 ## Alur Scan QR
 
@@ -224,6 +225,44 @@ Dashboard dilindungi **PIN sederhana** (dicek di browser):
 - Untuk keamanan nyata, gunakan Supabase Auth (login admin) lalu batasi policy
   sesuai `auth.uid()`.
 
+## Notifikasi Telegram
+
+Setiap ada **check-in baru**, server otomatis mengirim pesan Telegram ke admin
+(nama + kelas + jam WIB). Berjalan **server-side** lewat trigger database
+`check_ins` dan ekstensi `pg_net`, jadi tidak bergantung pada dashboard yang
+sedang terbuka dan tidak bisa dipalsukan dari browser.
+
+**Setup sekali saja:**
+
+1. Chat **@BotFather** di Telegram → `/newbot` → simpan **token** bot.
+2. Kirim pesan apa saja ke bot-mu, lalu buka
+   `https://api.telegram.org/bot<TOKEN>/getUpdates` dan catat `"chat":{"id": ...}`.
+   (Chat pribadi = angka positif; grup = negatif.)
+3. Jalankan `supabase/setup.sql` di SQL Editor.
+4. Isi token & chat id:
+
+   ```sql
+   update app_settings
+      set telegram_bot_token = '123456:ABC...',
+          telegram_chat_id   = '123456789',
+          notify_enabled     = true
+    where id = 1;
+   ```
+
+5. Tes dengan satu check-in. Untuk memeriksa pengiriman:
+
+   ```sql
+   select id, status_code, content, error_msg, created
+   from net._http_response order by created desc limit 5;
+   ```
+
+**Keamanan:** token tidak disimpan di repo/frontend. Tabel `app_settings`
+memakai RLS aktif **tanpa policy** + `revoke` untuk `anon`, sehingga token tidak
+bisa dibaca lewat anon key. Pengiriman dilakukan fungsi `security definer`.
+
+**Catatan:** kalau token/chat id salah atau Telegram sedang down, check-in tetap
+tersimpan — error notifikasi hanya menjadi `warning` di log server.
+
 ## Pencegahan Duplikat
 
 - Satu siswa hanya boleh 1 check-in valid per hari (`unique(student_id, checkin_date)`).
@@ -354,6 +393,7 @@ layar PIN dihapus). PIN hanya dipakai oleh dashboard admin (`checkin/dashboard.h
 | `tambah_morning_manual(p_identitas, p_tanggal)` | Catat berangkat pagi manual (koreksi/data lama) |
 | `hapus_morning_record(p_student_id, p_tanggal)` | Batalkan satu catatan berangkat pagi |
 | `reset_morning_all()` | Hapus SEMUA catatan berangkat pagi + nolkan poin (satu transaksi) |
+| `notify_telegram_checkin()` | Trigger `AFTER INSERT` pada `check_ins` → kirim pesan Telegram (nama, kelas, jam WIB) bila `app_settings.notify_enabled = true` |
 
 Mode untuk ketiga fungsi di atas: `before` (sebelum tanggal), `today` (hari ini),
 `all_before` (semua riwayat), `all` (semua termasuk hari ini).
@@ -525,6 +565,13 @@ perlu pasang ulang.
     dan aturan komposisi adil (4 petugas: 2 Kls 10 + 2 Kls 11 / 4 Kls 10 saat putaran kls 11
     selesai, gender 0L/2L) tetap diproses di klien. Halaman helper `seed-localstorage.html`
     telah dihapus. **Jalankan ulang `setup.sql`** di SQL Editor untuk membuat tabel dan fungsi gerbang.
+22. **Notifikasi Telegram tiap check-in**: trigger `check_ins` (`AFTER INSERT`)
+    mengirim pesan Telegram berisi **nama, kelas, dan jam WIB** lewat ekstensi
+    `pg_net` (server-side, async, tidak memperlambat check-in). Token bot & chat
+    id disimpan di tabel baru `app_settings` (RLS aktif tanpa policy + `revoke`
+    untuk `anon`, jadi tidak bisa dibaca lewat anon key); isi lewat SQL Editor.
+    Pesan hanya terkirim bila `notify_enabled = true`. **Jalankan ulang
+    `setup.sql`**, lalu isi `app_settings` (lihat bagian *Notifikasi Telegram*).
 
 ## Cara Menjalankan Secara Lokal (untuk testing)
 
